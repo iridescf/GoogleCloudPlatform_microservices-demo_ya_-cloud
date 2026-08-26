@@ -1,0 +1,141 @@
+stages:
+  - test
+  - build
+  - staging
+  - production
+
+variables:
+  DOCKER_HOST: tcp://docker:2375
+  DOCKER_TLS_CERTDIR: ""
+
+go-test-job:
+  stage: test
+  image:
+    name: golang:1.26
+  parallel:
+    matrix:
+      - SERVICE: shippingservice
+      - SERVICE: productcatalogservice
+      - SERVICE: frontend/validator
+      - SERVICE: checkoutservice/money
+  script:
+    - go version
+    - cd ./src/src/${SERVICE}/
+    - go test .
+  rules:
+    - changes:
+        - "src/src/${SERVICE}/**/*"
+
+с-test-job:
+  stage: test
+  image:
+    name: mcr.microsoft.com/dotnet/sdk:10.0
+  script:
+    - dotnet test ./src/src/cartservice/
+  rules:
+    - changes:
+        - "src/src/cartservice/**/*"
+
+build_job:
+  stage: build
+  image: docker:24.0.5
+  artifacts:
+    reports:
+      dotenv: build.env
+  services:
+    - name: docker:24.0.5-dind
+      alias: docker
+      command: [ "--tls=false", "--mtu=1400" ]
+      variables:
+        HEALTHCHECK_TCP_PORT: "2375"
+  parallel:
+    matrix:
+      - SERVICE: adservice
+      - SERVICE: cartservice
+      - SERVICE: checkoutservice
+      - SERVICE: currencyservice
+      - SERVICE: emailservice
+      - SERVICE: frontend
+      - SERVICE: loadgenerator
+      - SERVICE: paymentservice
+      - SERVICE: productcatalogservice
+      - SERVICE: recommendationservice
+      - SERVICE: shippingservice
+  variables:
+    REGISTRY: "orlovchik"
+    TAG: "$CI_COMMIT_SHORT_SHA"
+    CONTEXT_DIR: "src/src/$SERVICE"
+    DOCKERFILE_PATH: "src/src/$SERVICE/Dockerfile"
+  before_script:
+
+    - export DOCKER_HUB_USER=$(cat /etc/dockerhub/DOCKER_HUB_USER)
+    - export DOCKER_HUB_TOKEN=$(cat /etc/dockerhub/DOCKER_HUB_TOKEN)
+    - printf "%s" "$DOCKER_HUB_TOKEN" | docker login -u "$DOCKER_HUB_USER"
+      --password-stdin
+  script:
+    - |
+      if [ "$SERVICE" == "cartservice" ]; then
+        CONTEXT_DIR="src/src/cartservice/src"
+        DOCKERFILE_PATH="src/src/cartservice/src/Dockerfile"
+      fi
+    - docker build -t "$REGISTRY/$SERVICE:$TAG" -f "$DOCKERFILE_PATH"
+      "$CONTEXT_DIR"
+    - docker tag "$REGISTRY/$SERVICE:$TAG" "$REGISTRY/$SERVICE:test"
+    - docker push "$REGISTRY/$SERVICE:$TAG"
+    - docker push "$REGISTRY/$SERVICE:test"
+    - echo "${CONTEXT_DIR} ${DOCKERFILE_PATH}"
+    - echo "${SERVICE}_tag=${TAG}"
+    - echo "${SERVICE}_tag=${TAG}" >> build.env
+  rules:
+    - changes:
+        - "src/src/${SERVICE}/**/*"
+
+staging-job:
+  stage: staging
+  image: alpine/helm
+  environment: staging
+  script:
+    - |
+      cat <<EOF > images.yaml
+      image:
+        adservice: ${adservice_tag}
+        cartservice: ${cartservice_tag}
+        checkoutservice: ${checkoutservice_tag}
+        currencyservice: ${currencyservice_tag}
+        emailservice: ${emailservice_tag}
+        frontend: ${frontend_tag}
+        loadgenerator: ${loadgenerator_tag}
+        paymentservice: ${paymentservice_tag}
+        productcatalogservice: ${productcatalogservice_tag}
+        recommendationservice: ${recommendationservice_tag}
+        shippingservice: ${shippingservice_tag}
+      EOF
+    - cat images.yaml
+    - helm upgrade staging ./src/helm-chart -f images.yaml --namespace staging
+      --create-namespace --install --wait
+
+production-job:
+  stage: production
+  image: alpine/helm
+  environment: production
+  script:
+    - |
+      cat <<EOF > images.yaml
+      image:
+        adservice: ${adservice_tag}
+        cartservice: ${cartservice_tag}
+        checkoutservice: ${checkoutservice_tag}
+        currencyservice: ${currencyservice_tag}
+        emailservice: ${emailservice_tag}
+        frontend: ${frontend_tag}
+        loadgenerator: ${loadgenerator_tag}
+        paymentservice: ${paymentservice_tag}
+        productcatalogservice: ${productcatalogservice_tag}
+        recommendationservice: ${recommendationservice_tag}
+        shippingservice: ${shippingservice_tag}
+      EOF
+    - cat images.yaml
+    - helm upgrade production ./src/helm-chart --set
+      frontend.virtualService.create=true -f images.yaml --namespace production
+      --create-namespace --install --wait
+  when: manual
