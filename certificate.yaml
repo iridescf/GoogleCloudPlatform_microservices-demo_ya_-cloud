@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: Secret
+metadata:
+  name: docker-hub
+  namespace: gitlab-runner
+type: Opaque
+stringData:
+  DOCKER_HUB_USER: "docker username"
+  DOCKER_HUB_TOKEN: "access_token"
+  DOCKER_HOST: "tcp://docker:2375"
+  DOCKER_TLS_CERTDIR: ""

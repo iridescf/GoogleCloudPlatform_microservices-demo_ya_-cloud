@@ -1,0 +1,30 @@
+gitlabUrl: "https://git.21-school.ru/"
+
+rbac:
+  create: true
+  clusterWideAccess: true
+serviceAccount:
+  create: true
+
+runners:
+  config: |
+    [[runners]]
+      environment = [
+        "DOCKER_HUB_USER=${DOCKER_HUB_USER}",
+        "DOCKER_HUB_TOKEN=${DOCKER_HUB_TOKEN}",
+        "DOCKER_HOST=${DOCKER_HOST}",
+        "DOCKER_TLS_CERTDIR=${DOCKER_TLS_CERTDIR}"
+      ]
+      [runners.kubernetes]
+        namespace = "gitlab-runner"
+        image = "docker:stable"
+        privileged = true
+        cpu_request = "1000m"
+        memory_limit = "2Gi"
+        memory_request = "512Mi"
+        service_account = "gitlab-runner"
+        [[runners.kubernetes.volumes.secret]]
+          name = "docker-hub"
+          mount_path = "/etc/dockerhub"
+          read_only = true
+  secret: gitlab-runner
