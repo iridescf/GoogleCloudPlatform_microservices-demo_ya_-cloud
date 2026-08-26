@@ -1,13 +1,119 @@
-apiVersion: cert-manager.io/v1
-kind: Certificate
-metadata:
-  name: frontend-cert
-  namespace: istio-system
-spec:
-  secretName: frontend-cert-tls
-  issuerRef:
-    name: letsencrypt-prod
-    kind: ClusterIssuer
-  commonName: do14.orlovchik.ru
-  dnsNames:
-    - do14.orlovchik.ru
+# DO14
+
+## Part 1. Настройка CI и CD
+
+### 1. Описание проекта
+
+В качестве основы взят проект [GoogleCloudPlatform/microservices-demo](https://github.com/GoogleCloudPlatform/microservices-demo) -- демонстрационное приложение онлайн магазина, реализованное как набор микросервисов. В оригинальном репозитории присутствует:
+
+- frontend веб-интерфейс,
+- несколько бэкенд-сервисов для каталога товаров, корзины, платежей, доставки, рекомендаций, электронной почты и других функций,
+- механизм взаимодействия через gRPC и HTTP,
+- go и c# unit тесты микросервисов.
+
+### 2. Структура
+
+В каталоге `src` находится исходный код проекта:
+
+- папка `src/src/` содержит код каждого микросервиса и Dockerfile:
+  - `adservice`, `cartservice`, `checkoutservice`, `currencyservice`, `emailservice`, `frontend`, `loadgenerator`, `paymentservice`, `productcatalogservice`, `recommendationservice`, `shippingservice`;
+- Helm-чарт в `src/helm-chart`;
+- в корне `src/` присутствуют конфигурационные файлы: `gateway.yaml`, `certificate.yaml`, `gitlab-runner-values.yaml`.
+
+```
+src
+├── certificate.yaml
+├── docker-secret.yaml
+├── gateway.yaml
+├── gitlab-runner-values.yaml
+├── gitlab-secret.yaml
+├── issuer.yaml
+├── helm-chart
+│   ├── Chart.yaml
+│   ├── README.md
+│   ├── templates
+│   └── values.yaml
+├── src
+│   ├── adservice
+│   ├── cartservice
+│   ├── checkoutservice
+│   ├── currencyservice
+│   ├── emailservice
+│   ├── frontend
+│   ├── loadgenerator
+│   ├── paymentservice
+│   ├── productcatalogservice
+│   ├── recommendationservice
+│   └── shippingservice
+├── REPORT.md
+```
+
+### 3. Написание Dockerfile
+
+Согласно заданию, необходимо было написать Dockerfile для выбранного проекта, если это необходимо.
+
+Выбранный проект `GoogleCloudPlatform/microservices-demo` уже содержал готовые и оптимизированные файлы `Dockerfile` для каждого из микросервисов.
+
+Готовые `Dockerfile` уже соответствовали лучшим практикам в Devops: использовалась multi-stage сборка, оптимизировано кэширование слоев, использованы легковесные образы.
+
+Самостоятельное написание новых `Dockerfile` с нуля не потребовалось. Существующие докерфайлы были изучены, проверены локально с помощью `docker build` и интегрированы в этап `build` пайплайна.
+
+### 4. Модульные тесты
+
+В выбранном проекте уже реализованы модульные тесты для проверки бизнес-логики основных микросервисов, поэтому написание их с нуля не потребовалось.
+
+Существующие тесты интегрированы в пайплайн `.gitlab-ci.yml` на этапе `test` и разделены на две джобы в зависимости от стека:
+
+- **Go-микросервисы** (`go-test-job`): Тесты используют стандартный пакет `testing`. Например, в `productcatalogservice` тестируются функции получения, поиска и листинга товаров с замокированными данными. Запускаются командой `go test .` для сервисов `shippingservice`, `productcatalogservice`, `frontend/validator` и `checkoutservice/money`. Для ускорения работы используется `parallel: matrix`.
+- **C#-микросервисы** (`с-test-job`): Тестирование `cartservice` выполняется командой `dotnet test` в контейнере с .NET SDK.
+
+В CI/CD настроены правила `rules: changes`, благодаря которым тесты запускаются только при изменении исходного кода соответствующего микросервиса.
+
+### 5. Helm-чарт
+
+Для развертывания приложения в Kubernetes используется Helm-чарт, расположенный в директории `src/helm-chart`. Он cодержит в себе все необходимые манифесты (Deployments, Services, ServiceAccounts и т.д.) для микросервисов Online Boutique.
+
+Основные параметры вынесены в `values.yaml` для переопределения переменных для разных сред.
+
+### 6. CI/CD Пайплайн
+
+Пайплайн развертывания реализован в GitLab CI/CD (файл `.gitlab-ci.yml`) и состоит из 4 последовательных стадий:
+
+1. **`test` (Модульное тестирование)**:
+   - Выполняется проверка кода только при внесении изменений в директории соответствующих микросервисов (`rules: changes`).
+   - Исполнение разделено на джобы по стеку: `go-test-job` с использованием `parallel: matrix` для одновременного независимого тестирования 4 сервисов и `с-test-job` для `cartservice`.
+
+2. **`build` (Сборка и пуш образов)**:
+   - Сборка Docker-образов осуществляется через Docker-in-Docker.
+   - Сборка 11 микросервисов происходит параллельно.
+   - В качестве тега используется короткий хэш коммита. Собранные образы пушатся в Docker Hub.
+   - В конце этапа формируется артефакт `build.env`, в который динамически записываются переменные с тегами только что собранных образов в. Этот артефакт пробрасывается на следующие этапы.
+
+3. **`staging` (Тестовое развертывание)**:
+   - Автоматический деплой в изолированный неймспейс `staging`.
+   - Скрипт генерирует файл `images.yaml`, подставляя в него значения тегов из артефакта `build.env`.
+   - Вызов `helm upgrade ... -f images.yaml` обновляет релиз в кластере строго теми образами, которые прошли сборку в текущем пайплайне.
+   - Отключено создание сервиса для публичного доступа к приложению.
+
+4. **`production` (Продуктовое развертывание)**:
+   - Деплой в неймспейс `production` запускается вручную.
+   - Аналогично этапу staging формируется файл `images.yaml` с тегированными образами.
+   - Команда Helm разворачивает релиз с дополнительным флагом `--set frontend.virtualService.create=true`, активируя публичный доступ к приложению.
+
+### 7. Настройка GitLab Runner в Kubernetes
+
+Для автоматизации CI/CD в кластере Kubernetes был развернут и настроен **GitLab Runner**.
+
+- Развертывание производилось с помощью официального Helm-чарта GitLab Runner.
+- Кастомная конфигурация описана в файле `gitlab-runner-values.yaml`:
+  - Настроен RBAC: создает сервисную учетную запись `gitlab-runner` с необходимыми правами для запуска job и деплоя ресурсов в кластер.
+  - В блоке `runners.config` описан kubernetes-executor с образом `docker:stable` и заданными лимитами ресурсов.
+  - Настроены переменные среды `DOCKER_HUB_USER` и `DOCKER_HUB_TOKEN` для авторизации при пуше образов на этапе сборки.
+
+### 8. Инфраструктура
+
+Чувствительные данные вынесены в Kubernetes Secrets. Токен для регистрации самого GitLab Runner передается через секрет, указанный в `secret: gitlab-runner`. Авторизация в Docker Hub также использует скрытые токены.
+
+`gateway.yaml` описывает конфигурацию Gateway. Он настраивает порты, хосты и терминацию трафика, маршрутизируя внешние запросы к микросервису `frontend`.
+
+`certificate.yaml` cодержит манифест Certificate для интеграции с контроллером `cert-manager`. Он отвечает за автоматический выпуск и продление TLS-сертификатов.
